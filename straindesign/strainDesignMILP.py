@@ -22,6 +22,7 @@
 import numpy as np
 from scipy import sparse
 import time
+from copy import deepcopy
 from typing import Dict, List, Tuple
 from straindesign import SDProblem, SDSolutions, MILP_LP, SDModule, Model
 from straindesign.names import *
@@ -89,6 +90,14 @@ class SDMILP(SDProblem, MILP_LP):
         # Remove non-knockable z-variables before solver sees them
         self._trim_z_variables()
         # Build MILP object from constructed problem
+        self._init_backend()
+
+    # Attributes that are not copied by store_initial_state: the solver backend is rebuilt instead,
+    # model and sd_modules are only read and are kept as references.
+    _STATE_EXCLUDE = ('backend', 'model', 'sd_modules', '_initial_state')
+
+    def _init_backend(self):
+        """Load the constructed problem into a (new) solver backend"""
         MILP_LP.__init__(self,
                          c=self.c,
                          A_ineq=self.A_ineq,
@@ -103,6 +112,32 @@ class SDMILP(SDProblem, MILP_LP):
                          solver=self.solver,
                          seed=self.seed,
                          milp_threads=self.milp_threads)
+
+    def store_initial_state(self):
+        """Store a copy of the constructed MILP, so that it can be solved again later from scratch
+
+        Solving changes the MILP (e.g., found solutions are excluded by additional constraints and
+        bounds). Call this after construction and before solving. restore_initial_state() then resets
+        the MILP to this state without repeating the (expensive) MILP construction.
+        """
+        self._initial_state = {k: deepcopy(v) for k, v in self.__dict__.items() if k not in self._STATE_EXCLUDE}
+
+    def restore_initial_state(self, seed=None):
+        """Reset the MILP to the state stored by store_initial_state() and rebuild the solver backend
+
+        Args:
+            seed (int, optional): New seed for the MILP solver. If None, the stored seed is used.
+        """
+        if getattr(self, '_initial_state', None) is None:
+            raise Exception('No stored MILP state. Call store_initial_state() before solving.')
+        for k in [k for k in self.__dict__ if k not in self._STATE_EXCLUDE and k not in self._initial_state]:
+            delattr(self, k)
+        for k, v in self._initial_state.items():
+            setattr(self, k, deepcopy(v))
+        if seed is not None:
+            self.seed = int(seed)
+        self.backend = None  # release the old solver model before building the new one
+        self._init_backend()
 
     def _trim_z_variables(self):
         """Remove non-knockable (ub=0) z-variables from MILP matrices.
@@ -371,6 +406,10 @@ class SDMILP(SDProblem, MILP_LP):
                         self.add_exclusion_constraints_ineq(z1)
                     else:  # return to outside loop
                         break
+        # The loops also end when the time is up between two solver calls. The last solver status is then
+        # still OPTIMAL, although not all solutions were found.
+        if status == OPTIMAL and endtime - time.time() <= 0:
+            status = TIME_LIMIT
         if status == INFEASIBLE and sols.shape[0] > 0:  # all solutions found
             status = OPTIMAL
         if status == TIME_LIMIT and sols.shape[0] > 0:  # some solutions found, timelimit reached
@@ -490,6 +529,10 @@ class SDMILP(SDProblem, MILP_LP):
                     self.add_exclusion_constraints_ineq(z1)
                 else:  # return to outside loop
                     break
+        # The loops also end when the time is up between two solver calls. The last solver status is then
+        # still OPTIMAL, although not all solutions were found.
+        if status == OPTIMAL and endtime - time.time() <= 0:
+            status = TIME_LIMIT
         if status == INFEASIBLE and sols.shape[0] > 0:  # all solutions found
             status = OPTIMAL
         if status == TIME_LIMIT and sols.shape[0] > 0:  # some solutions found, timelimit reached
@@ -591,6 +634,10 @@ class SDMILP(SDProblem, MILP_LP):
                         self.add_exclusion_constraints(z[i])
             if (status != OPTIMAL):  # or (z[i]*self.cost == self.max_cost):
                 break
+        # The loops also end when the time is up between two solver calls. The last solver status is then
+        # still OPTIMAL, although not all solutions were found.
+        if status == OPTIMAL and endtime - time.time() <= 0:
+            status = TIME_LIMIT
         if status == INFEASIBLE and sols.shape[0] > 0:  # all solutions found or solution limit reached
             status = OPTIMAL
         if status == TIME_LIMIT and sols.shape[0] > 0:  # some solutions found, timelimit reached

@@ -420,7 +420,7 @@ class SDSolutions(object):
         if grp_idx in self._expanded_groups:
             return [self.reaction_sd[j] for j, g in enumerate(self.group_map) if g == grp_idx]
 
-        from straindesign.networktools import expand_sd, filter_sd_maxcost
+        from straindesign.networktools import expand_sd, filter_sd_maxcost, filter_sd_extra_costs
         meta = self._expansion_meta
         compressed_sd = meta['compressed_sd']
         cmp_mapReac = meta['compression_map']
@@ -429,6 +429,7 @@ class SDSolutions(object):
         expanded = expand_sd([compressed_sd[grp_idx].copy()], cmp_mapReac)
         expanded = filter_sd_maxcost(expanded, meta['max_cost'],
                                      meta['uncmp_ko_cost'], meta['uncmp_ki_cost'])
+        expanded = filter_sd_extra_costs(expanded, meta.get('extra_costs'))
         # Postprocess regulatory interventions (inline to avoid circular import)
         reg_cost = meta.get('uncmp_reg_cost', {})
         for s in expanded:

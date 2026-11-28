@@ -1346,6 +1346,102 @@ def compress_ki_ko_cost(kocost, kicost, cmp_mapReac):
     return kocost, kicost, cmp_mapReac
 
 
+def compress_extra_costs(extra_costs, cmp_mapReac, cmp_reac_ids):
+    """Translate extra cost constraints to the identifiers of a compressed model
+
+    An extra cost constraint (cost_dict, max_cost) bounds sum(cost_dict[r] * z_r) <= max_cost, where
+    z_r = 1 if reaction r is knocked out or knocked in. Each compression step is translated with the
+    same rules that compress_ki_ko_cost applies to the intervention costs, using the costs stored in
+    cmp_mapReac (call this after compress_ki_ko_cost). For a lumped reaction R with members S:
+
+    - sequential lump with KI members: R is knocked in if all KI members are knocked in
+      -> coefficient of R = sum of the coefficients of the KI members (exact)
+    - sequential lump with KO members only: R is knocked out by knocking out any one KO member
+      -> coefficient of R = smallest coefficient of the KO members
+    - parallel lump with KO members: R is knocked out if all KO members are knocked out
+      -> coefficient of R = sum of the coefficients of the KO members (exact)
+    - parallel lump with KI members only: R is knocked in by knocking in any one KI member
+      -> coefficient of R = smallest coefficient of the KI members
+
+    In the two 'any one member' cases the compressed constraint is a relaxation if the members have
+    different coefficients: it admits a compressed design if at least one of its expansions could satisfy
+    it. The expanded designs must therefore be checked against the original constraints
+    (filter_sd_extra_costs). Designs may then be missed, because the MILP also excludes all supersets of a
+    compressed design whose expansions were all rejected; a warning is logged in this case. (Parallel
+    lumping of reactions in extra cost constraints is avoided in compute_strain_designs, so only the
+    sequential KO case can occur there.) Members that are neither KO nor KI
+    candidates are never intervened (z = 0) and contribute nothing. Reactions that are not in the
+    compressed model (e.g. removed as blocked) are never part of a design and are dropped as well.
+
+    Args:
+        extra_costs (list of tuples):
+            List of (cost_dict, max_cost) with reaction identifiers of the uncompressed model
+
+        cmp_mapReac (list of dicts):
+            Compression map, updated with the intervention costs by compress_ki_ko_cost
+
+        cmp_reac_ids (iterable of str):
+            Reaction identifiers of the compressed model
+
+    Returns:
+        (list of tuples):
+        The extra cost constraints with reaction identifiers of the compressed model
+    """
+    cmp_extra_costs = []
+    relaxed = set()
+    for cost_dict, max_cost in extra_costs:
+        coeffs = {r: float(c) for r, c in cost_dict.items() if c != 0}
+        for cmp in cmp_mapReac:
+            reac_map_exp = cmp["reac_map_exp"]
+            parallel = cmp["parallel"]
+            kocost = cmp.get(KOCOST) or {}
+            kicost = cmp.get(KICOST) or {}
+            new_coeffs = {}
+            mapped = set()
+            for r_cmp, r_orig in reac_map_exp.items():
+                members = [s for s in r_orig if s in coeffs]
+                if not members:
+                    continue
+                mapped.update(members)
+                ki = [s for s in r_orig if s in kicost]
+                ko = [s for s in r_orig if s in kocost]
+                any_one = None  # members of which any one is intervened, if R is intervened
+                if not parallel and ki:
+                    c = sum(coeffs.get(s, 0.0) for s in ki)
+                elif not parallel and ko:
+                    any_one = ko
+                elif parallel and ko:
+                    c = sum(coeffs.get(s, 0.0) for s in ko)
+                elif parallel and ki:
+                    any_one = ki
+                else:
+                    c = 0.0
+                if any_one is not None:
+                    member_coeffs = [coeffs.get(s, 0.0) for s in any_one]
+                    c = min(member_coeffs)
+                    if max(member_coeffs) != c:
+                        relaxed.add(r_cmp)
+                if c != 0:
+                    new_coeffs[r_cmp] = c
+            # reactions that are not in this compression map keep their identifier
+            new_coeffs.update({r: c for r, c in coeffs.items() if r not in mapped})
+            coeffs = new_coeffs
+        cmp_reac_ids = set(cmp_reac_ids)
+        dropped = sorted(r for r in coeffs if r not in cmp_reac_ids)
+        if dropped:
+            logging.info('  Extra cost constraint: ' + str(dropped) + ' not in the compressed model (blocked), dropped.')
+        coeffs = {r: c for r, c in coeffs.items() if r in cmp_reac_ids}
+        if not coeffs and max_cost is not None and max_cost < 0:
+            logging.warning('  Extra cost constraint ' + str(cost_dict) + ' <= ' + str(max_cost) + ' cannot be '\
+                            'satisfied, because none of its reactions can be targeted in the compressed model.')
+        cmp_extra_costs.append((coeffs, max_cost))
+    if relaxed:
+        logging.warning('  Extra cost constraints are relaxed for the lumped reactions ' + str(sorted(relaxed)) +\
+                        ', whose members have different coefficients. Expanded designs are checked against the '\
+                        'original constraints, but designs may be missed. Use compress=False for an exact result.')
+    return cmp_extra_costs
+
+
 def estimate_expansion_size(compressed_sds, cmp_mapReac):
     """Estimate total expanded solutions without doing the expansion.
 
@@ -1484,6 +1580,40 @@ def filter_sd_maxcost(sd, max_cost, kocost, kicost):
         [s.update({'**cost**': c}) for s, c in zip(sd, costs)]
         sd.sort(key=lambda x: x.pop('**cost**'))
     return sd
+
+
+def filter_sd_extra_costs(sd, extra_costs):
+    """Filter out strain designs that violate extra cost constraints
+
+    A reaction counts as intervened (z = 1) if it is knocked out (value < 0) or knocked in (value > 0).
+    Needed after expanding designs from a compressed model, because the compressed extra cost
+    constraints may be relaxations of the original ones (see compress_extra_costs).
+
+    Args:
+        sd (list of dicts):
+            Strain designs with reaction identifiers of the uncompressed model
+
+        extra_costs (list of tuples):
+            List of (cost_dict, max_cost) with reaction identifiers of the uncompressed model
+
+    Returns:
+        (list of dicts):
+        Strain designs that comply with all extra cost constraints
+    """
+    if not extra_costs:
+        return sd
+
+    def complies(s):
+        for cost_dict, max_cost in extra_costs:
+            if max_cost is None:
+                continue
+            total = sum(float(c) for r, c in cost_dict.items()
+                        if r in s and not isinstance(s[r], bool) and s[r] != 0)
+            if total > max_cost + 1e-8:
+                return False
+        return True
+
+    return [s for s in sd if complies(s)]
 
 
 def modules_coeff2rational(sd_modules):

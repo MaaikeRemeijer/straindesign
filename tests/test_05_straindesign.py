@@ -403,3 +403,163 @@ def test_lazy_expansion(model_small_example):
             pass
     finally:
         csd.LAZY_EXPANSION_THRESHOLD = orig_threshold
+
+
+def _count_milp_constructions(monkeypatch):
+    """Count how often compute_strain_designs constructs an SDMILP."""
+    import sys
+    csd = sys.modules['straindesign.compute_strain_designs']
+    counter = {'n': 0}
+    orig_cls = csd.SDMILP
+
+    class CountingSDMILP(orig_cls):
+
+        def __init__(self, *args, **kwargs):
+            counter['n'] += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(csd, 'SDMILP', CountingSDMILP)
+    return counter
+
+
+def _sorted_sd(solution):
+    return sorted(str(sorted(s.items())) for s in solution.get_reaction_sd())
+
+
+@pytest.mark.timeout(60)
+def test_multiple_seeds(curr_solver, model_small_example, comp_approach, bigM, monkeypatch):
+    """A list of seeds constructs the MILP once and gives the same results as separate runs."""
+    modules = [sd.SDModule(model_small_example, SUPPRESS, constraints=["R3 - 0.5 R1 <= 0.0", "R2 <= 0", "R1 >= 0.1"])]
+    modules += [
+        sd.SDModule(model_small_example, SUPPRESS, constraints=["1.0 R3 - 0.5 R1 - 0.5 R2 <= 0.0 ", "1.0 R2 >= 0.0 ", "1.0 R1 >= 0.1 "])
+    ]
+    modules += [sd.SDModule(model_small_example, PROTECT, constraints=["1.0 R3 >= 1.0 "])]
+    kwargs = dict(sd_modules=modules, max_cost=inf, max_solutions=inf, solution_approach=comp_approach, ki_cost={'R2': 1},
+                  solver=curr_solver, M=bigM)
+    seeds = [11, 22, 33]
+    counter = _count_milp_constructions(monkeypatch)
+    sol_multi = sd.compute_strain_designs(model_small_example, seed=seeds, **kwargs)
+    assert counter['n'] == 1, "MILP should be constructed only once"
+    assert isinstance(sol_multi, dict) and list(sol_multi.keys()) == seeds
+    for s in seeds:
+        sol_single = sd.compute_strain_designs(model_small_example, seed=s, **kwargs)
+        assert _sorted_sd(sol_multi[s]) == _sorted_sd(sol_single)
+    assert {'R4': -1.0} in sol_multi[seeds[-1]].get_reaction_sd()
+
+
+@pytest.mark.timeout(60)
+def test_multiple_seeds_size1_mcs(curr_solver, model_small_example):
+    """Size-1 MCS (found by FVA, not by the MILP) must be returned correctly for every seed."""
+    modules = [sd.SDModule(model_small_example, SUPPRESS, constraints=["R3 - 0.5 R1 <= 0.0", "R2 <= 0", "R1 >= 0.1"])]
+    modules += [sd.SDModule(model_small_example, PROTECT, constraints=["1.0 R3 >= 1.0 "])]
+    kwargs = dict(sd_modules=modules, max_cost=inf, max_solutions=inf, solution_approach=BEST, solver=curr_solver)
+    seeds = [5, 6]
+    sol_multi = sd.compute_strain_designs(model_small_example, seed=seeds, **kwargs)
+    sol_single = sd.compute_strain_designs(model_small_example, seed=seeds[0], **kwargs)
+    for s in seeds:
+        assert _sorted_sd(sol_multi[s]) == _sorted_sd(sol_single)
+
+
+@pytest.mark.timeout(60)
+def test_multiple_seeds_optknock(curr_solver, model_weak_coupling, monkeypatch):
+    """Multiple seeds with a bilevel module (objective is fixed and changed while solving)."""
+    modules = [sd.SDModule(model_weak_coupling, OPTKNOCK, outer_objective='r_P', inner_objective='r_BM', constraints='r_BM>=1')]
+    kocost = {'r1': 1, 'r2': 1, 'r4': 1.1, 'r5': 0.75, 'r7': 0.8, 'r8': 1, 'r9': 1, 'r_S': 1.0, 'r_P': 1, 'r_BM': 1, 'r_Q': 1.5}
+    kwargs = dict(sd_modules=modules, max_cost=4, max_solutions=3, solution_approach=BEST, ko_cost=kocost,
+                  ki_cost={'r3': 0.6, 'r6': 1.0}, solver=curr_solver)
+    seeds = [7, 8]
+    counter = _count_milp_constructions(monkeypatch)
+    sol_multi = sd.compute_strain_designs(model_weak_coupling, seed=seeds, **kwargs)
+    assert counter['n'] == 1
+    for s in seeds:
+        assert len(sol_multi[s].reaction_sd) == 3
+        sol_single = sd.compute_strain_designs(model_weak_coupling, seed=s, **kwargs)
+        assert _sorted_sd(sol_multi[s]) == _sorted_sd(sol_single)
+
+
+def test_multiple_seeds_invalid(model_small_example):
+    modules = [sd.SDModule(model_small_example, SUPPRESS, constraints=["R3 - 0.5 R1 <= 0.0", "R2 <= 0", "R1 >= 0.1"])]
+    with pytest.raises(Exception):
+        sd.compute_strain_designs(model_small_example, sd_modules=modules, seed=[1, 1])
+    with pytest.raises(Exception):
+        sd.compute_strain_designs(model_small_example, sd_modules=modules, seed=[])
+
+
+def test_compress_extra_costs_mapping():
+    """Extra cost constraints follow the KI/KO rules of compress_ki_ko_cost through each compression step."""
+    from straindesign.networktools import compress_extra_costs
+    cmp_mapReac = [{
+        'parallel': False,
+        'reac_map_exp': {'a*b': {'a': 1, 'b': 1}, 'c*d': {'c': 1, 'd': 1}, 'e*f': {'e': 1, 'f': 1}, 'g': {'g': 1}},
+        KOCOST: {'a': 1, 'b': 1, 'e': 1, 'f': 1, 'g': 1},
+        KICOST: {'c': 1, 'd': 1},
+    }, {
+        'parallel': True,
+        'reac_map_exp': {'a*b*g': {'a*b': 1, 'g': 1}, 'c*d': {'c*d': 1}, 'e*f': {'e*f': 1}},
+        KOCOST: {'a*b': 1, 'g': 1, 'e*f': 1},
+        KICOST: {'c*d': 2},
+    }]
+    extra = [({'a': 1, 'b': 1, 'c': 1, 'd': 2, 'e': -1, 'g': 3, 'x': 5}, 2)]
+    cmp_extra = compress_extra_costs(extra, cmp_mapReac, ['a*b*g', 'c*d', 'e*f'])
+    # sequential KO a*b: min(1, 1) = 1; parallel KO a*b*g: 1 + 3; sequential KI c*d: 1 + 2;
+    # sequential KO e*f: min(-1, 0); 'x' is not in the compressed model
+    assert cmp_extra == [({'a*b*g': 4.0, 'c*d': 3.0, 'e*f': -1.0}, 2)]
+
+
+def test_filter_sd_extra_costs():
+    from straindesign.networktools import filter_sd_extra_costs
+    sds = [{'a': -1.0, 'b': 1.0}, {'a': -1.0, 'b': 0.0}, {'c': -1.0, 'reg': True}]
+    extra = [({'a': 1, 'b': 1}, 1), ({'a': -1, 'c': -1}, -1)]
+    assert filter_sd_extra_costs(sds, extra) == [{'a': -1.0, 'b': 0.0}, {'c': -1.0, 'reg': True}]
+    assert filter_sd_extra_costs(sds, None) == sds
+
+
+ALL_SMALL = ['R1', 'R2', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10']
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('extra_costs, exact', [
+    ([({'R4': 1}, 0)], True),  # R4 is lumped with R7 and R10; R4 must not be knocked out
+    ([({'R7': 1, 'R10': 1}, 0)], True),  # neither R7 nor R10 knocked out
+    ([({r: 1 for r in ALL_SMALL}, 1)], True),  # at most 1 intervention
+    ([({'R2': 1, 'R1': -1}, 0)], True),  # R2 knock-in only together with R1 knockout
+    # exactly 2 interventions: without compression, the MILP also finds designs that knock out two members of
+    # the lumped reaction R10*R4*R7 (one of them is redundant). The compressed MILP can't represent these.
+    ([({r: 1 for r in ALL_SMALL}, 2), ({r: -1 for r in ALL_SMALL}, -2)], False),
+])
+def test_extra_costs_with_compression(model_small_example, extra_costs, exact):
+    """Extra cost constraints on lumped reactions give the same designs with and without compression."""
+    solver = next(s for s in [CPLEX, GUROBI, SCIP, GLPK] if s in sd.avail_solvers)
+    modules = [sd.SDModule(model_small_example, SUPPRESS, constraints=["R3 - 0.5 R1 <= 0.0", "R2 <= 0", "R1 >= 0.1"])]
+    modules += [
+        sd.SDModule(model_small_example, SUPPRESS, constraints=["1.0 R3 - 0.5 R1 - 0.5 R2 <= 0.0 ", "1.0 R2 >= 0.0 ", "1.0 R1 >= 0.1 "])
+    ]
+    modules += [sd.SDModule(model_small_example, PROTECT, constraints=["1.0 R3 >= 1.0 "])]
+    results = {}
+    for compress in [True, False]:
+        sol = sd.compute_strain_designs(model_small_example, sd_modules=modules, max_solutions=inf, max_cost=inf,
+                                        solution_approach=BEST, ki_cost={'R2': 1}, solver=solver,
+                                        compress=compress, extra_costs=extra_costs)
+        results[compress] = {frozenset((k, v) for k, v in s.items() if v != 0) for s in sol.get_reaction_sd()}
+    assert results[True], 'expected at least one design'
+    if exact:
+        assert results[True] == results[False]
+    else:
+        assert results[True] <= results[False]
+        lumped = {'R4', 'R7', 'R10'}
+        assert all(len(lumped & {k for k, _ in s}) >= 2 for s in results[False] - results[True])
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize('approach', [ANY, BEST, POPULATE])
+def test_status_after_time_limit(model_small_example, approach):
+    """A run that is stopped by the time limit must not report OPTIMAL (= all solutions found)."""
+    solver = next(s for s in [CPLEX, GUROBI, SCIP, GLPK] if s in sd.avail_solvers)
+    modules = [sd.SDModule(model_small_example, SUPPRESS, constraints=["R3 - 0.5 R1 <= 0.0", "R2 <= 0", "R1 >= 0.1"])]
+    modules += [sd.SDModule(model_small_example, PROTECT, constraints=["1.0 R3 >= 1.0 "])]
+    kwargs = dict(sd_modules=modules, max_solutions=inf, max_cost=inf, solution_approach=approach,
+                  ki_cost={'R2': 1}, solver=solver)
+    sol = sd.compute_strain_designs(model_small_example, time_limit=1e-9, **kwargs)
+    assert sol.status in [TIME_LIMIT, TIME_LIMIT_W_SOL]
+    sol = sd.compute_strain_designs(model_small_example, time_limit=60, **kwargs)
+    assert sol.status == OPTIMAL

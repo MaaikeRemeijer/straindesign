@@ -32,6 +32,7 @@ from straindesign.names import *
 from straindesign.networktools import   remove_ext_mets, bound_blocked_or_irrevers_fva, \
                                         reduce_gpr, extend_model_gpr, extend_model_regulatory, \
                                         compress_model, compress_modules, compress_ki_ko_cost, expand_sd, filter_sd_maxcost, \
+                                        compress_extra_costs, filter_sd_extra_costs, \
                                         estimate_expansion_size, with_suppressed_lp, _silent_io
 
 
@@ -144,19 +145,27 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
         time_limit (optional (int)): (Default: inf)
             The time limit in seconds for the MILP-solver.
 
+        seed (optional (int or list of int)): (Default: random)
+            Seed for the MILP solver. If a list of seeds is given, the preprocessing and the MILP construction
+            are carried out only once. The MILP is then solved once per seed, each time starting from the
+            constructed MILP, and a dict {seed: SDSolutions} is returned instead of a single SDSolutions object.
+            time_limit and max_solutions apply to each run separately.
+
         advanced, use_scenario (optional (bool)):
             Dummy parameters used for the CNApy interface.
 
     Returns:
-        (SDSolutions):
+        (SDSolutions or dict):
 
-            An object that contains all computed strain designs. If strain designs were computed
+            An object that contains all computed strain designs (a dict {seed: SDSolutions} if a list
+            of seeds was given). If strain designs were computed
             as gene-interventions, the solution object contains a set of corresponding reaction-interventions
             that facilitate the analysis of the computed strain designs with COBRA methods.
     """
     allowed_keys = {
         MODULES, SETUP, SOLVER, MAX_COST, MAX_SOLUTIONS, 'M', 'compress', 'gene_kos', KOCOST, KICOST, GKOCOST, GKICOST, REGCOST,
-        SOLUTION_APPROACH, 'advanced', 'use_scenario', T_LIMIT, SEED, MILP_THREADS, 'compression_backend', 'dump_preprocessed'
+        SOLUTION_APPROACH, 'advanced', 'use_scenario', T_LIMIT, SEED, MILP_THREADS, 'compression_backend', 'dump_preprocessed',
+        EXTRA_COSTS
     }
     logging.info('Preparing strain design computation.')
     if SETUP in kwargs:
@@ -195,7 +204,18 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
     if 'use_scenario' in kwargs:
         model_id = kwargs.pop('use_scenario')
 
-    if SEED not in kwargs:
+    # A list of seeds constructs the MILP only once (with the first seed) and then solves it once per
+    # seed, each time starting from the constructed MILP. The result is then a dict {seed: SDSolutions}.
+    seeds = None
+    if SEED in kwargs and isinstance(kwargs[SEED], (list, tuple, np.ndarray)):
+        seeds = [int(s) for s in kwargs[SEED]]
+        if not seeds:
+            raise Exception("The list of seeds must not be empty.")
+        if len(set(seeds)) < len(seeds):
+            raise Exception("The list of seeds contains duplicates: " + str(seeds) + ".")
+        kwargs[SEED] = seeds[0]
+        logging.info("  Using seeds " + str(seeds))
+    elif SEED not in kwargs:
         kwargs[SEED] = int(np.random.default_rng().integers(1, 2**16 - 1))
         logging.info("  Using random seed " + str(kwargs[SEED]))
     else:
@@ -257,6 +277,15 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
     if len(bilvl_modules) > 1:
         raise Exception("Only one of the module types 'OptKnock', 'RobustKnock', 'OptCouple' and 'DoubleOpt' can be defined per "\
                             "strain design setup.")
+    # check that the extra cost constraints only reference reactions that exist. Unknown identifiers
+    # are dropped silently when the constraint rows are built, which leaves a meaningless constraint.
+    if EXTRA_COSTS in kwargs and kwargs[EXTRA_COSTS]:
+        model_reac_ids = set(model.reactions.list_attr('id'))
+        for cost_dict, _ in kwargs[EXTRA_COSTS]:
+            missing = sorted(set(cost_dict) - model_reac_ids)
+            if missing:
+                raise Exception("The " + EXTRA_COSTS + " constraint " + str(cost_dict) + " references reactions that are "\
+                                    "not in the model: " + str(missing) + ".")
     # Validate module constraints with the selected solver (the SDModule
     # constructor validates with the model's default solver, which may differ).
     from straindesign import fba as _fba
@@ -326,12 +355,18 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
                     if p in [INNER_OBJECTIVE, OUTER_OBJECTIVE, PROD_ID]:
                         for k in param.keys():
                             no_par_compress_reacs.add(k)
+        # Also exclude reactions named in extra cost constraints: in a parallel lump, the constraints could
+        # only be translated as a relaxation (see compress_extra_costs)
+        for cost_dict, _ in kwargs.get(EXTRA_COSTS) or []:
+            no_par_compress_reacs.update(cost_dict.keys())
         compression_backend = kwargs.get('compression_backend', 'sparse_rref')
         logging.info('Compressing Network (' + str(len(cmp_model.reactions)) + ' reactions).')
         t0 = time.time()
         cmp_mapReac_1 = compress_model(cmp_model, no_par_compress_reacs,
                                         compression_backend=compression_backend,
                                         propagate_gpr=True)
+        # compress_model renamed the protected reactions that were lumped as coupled reactions
+        extra_cost_reacs_cmp = set(no_par_compress_reacs) if kwargs.get(EXTRA_COSTS) else set()
         sd_modules = compress_modules(sd_modules, cmp_mapReac_1)
         # Compress reaction + regulatory costs only (gene costs not yet added)
         cmp_ko_cost, cmp_ki_cost, cmp_mapReac_1 = compress_ki_ko_cost(
@@ -421,6 +456,7 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
                     if p in [INNER_OBJECTIVE, OUTER_OBJECTIVE, PROD_ID]:
                         for k in param.keys():
                             no_par_compress_reacs.add(k)
+        no_par_compress_reacs.update(extra_cost_reacs_cmp)
         cmp_mapReac_2 = compress_model(cmp_model, no_par_compress_reacs,
                                         compression_backend=compression_backend)
         sd_modules = compress_modules(sd_modules, cmp_mapReac_2)
@@ -484,7 +520,14 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
     if REGCOST in kwargs1:
         kwargs1.pop(REGCOST)
 
-    kwargs_milp = {k: v for k, v in kwargs.items() if k in [SOLVER, MAX_COST, 'M', SEED, MILP_THREADS]}
+    # The extra cost constraints reference reactions of the uncompressed model. Translate them to the
+    # compressed model for the MILP and keep the originals to check the expanded designs.
+    orig_extra_costs = None
+    if kwargs.get(EXTRA_COSTS):
+        orig_extra_costs = deepcopy(kwargs[EXTRA_COSTS])
+        kwargs[EXTRA_COSTS] = compress_extra_costs(orig_extra_costs, cmp_mapReac, cmp_model.reactions.list_attr('id'))
+
+    kwargs_milp = {k: v for k, v in kwargs.items() if k in [SOLVER, MAX_COST, 'M', SEED, MILP_THREADS, EXTRA_COSTS]}
     kwargs_milp.update({KOCOST: cmp_ko_cost})
     kwargs_milp.update({KICOST: cmp_ki_cost})
     kwargs_milp.update({'essential_kis': essential_kis})
@@ -495,6 +538,8 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
     t0 = time.time()
     sd_milp = SDMILP(cmp_model, sd_modules, **kwargs_milp)
     logging.info('  MILP constructed (%.1fs).' % (time.time() - t0))
+    if seeds is not None:
+        sd_milp.store_initial_state()
 
     kwargs_computation = {}
     if MAX_SOLUTIONS in kwargs:
@@ -536,6 +581,7 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
                 'orig_gki_cost': locals().get('orig_gki_cost'),
                 'max_cost': kwargs[MAX_COST],
                 'cmp_size1_mcs': cmp_size1_mcs,
+                'extra_costs': orig_extra_costs,
             }, f)
         logging.info('Preprocessed data saved to ' + dump_path)
         logging.info('  Resume with:')
@@ -555,6 +601,7 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
             for grp_idx, cmp_s in enumerate(cmp_size1_mcs):
                 expanded = expand_sd([cmp_s.copy()], cmp_mapReac)
                 expanded = filter_sd_maxcost(expanded, kwargs[MAX_COST], uncmp_ko_cost, uncmp_ki_cost)
+                expanded = filter_sd_extra_costs(expanded, orig_extra_costs)
                 expanded = postprocess_reg_sd(uncmp_reg_cost, expanded)
                 for s in expanded:
                     sd.append(s)
@@ -567,33 +614,48 @@ def compute_strain_designs(model: Model, **kwargs: dict) -> SDSolutions:
         logging.info('Returned %d size-1 MCS. MILP solve skipped (dump_preprocessed mode).' % len(sd))
         return sd_solutions
 
-    # solve MILP
-    logging.info('  Solving MILP (%s)...' % solution_approach)
-    t0 = time.time()
-    if solution_approach == ANY:
-        cmp_sd_solution = sd_milp.compute(**kwargs_computation)
-    elif solution_approach == BEST:
-        cmp_sd_solution = sd_milp.compute_optimal(**kwargs_computation)
-    elif solution_approach == POPULATE:
-        cmp_sd_solution = sd_milp.enumerate(**kwargs_computation)
-    logging.info('  MILP solved (%.1fs).' % (time.time() - t0))
+    results = {}
+    for i, seed in enumerate(seeds if seeds is not None else [kwargs[SEED]]):
+        if seeds is not None:
+            logging.info('MILP run %d/%d (seed %d).' % (i + 1, len(seeds), seed))
+            if i > 0:
+                # reset the MILP to its constructed state and load it into a new solver object with the next seed
+                t0 = time.time()
+                sd_milp.restore_initial_state(seed=seed)
+                logging.info('  MILP reset to constructed state (%.1fs).' % (time.time() - t0))
 
-    # Decompress solutions
-    setup = deepcopy(cmp_sd_solution.sd_setup)
-    setup.update({MODULES: orig_sd_modules, KOCOST: orig_ko_cost, KICOST: orig_ki_cost, REGCOST: orig_reg_cost})
-    if kwargs['gene_kos']:
-        setup.update({GKOCOST: orig_gko_cost, GKICOST: orig_gki_cost})
+        # solve MILP
+        logging.info('  Solving MILP (%s)...' % solution_approach)
+        t0 = time.time()
+        if solution_approach == ANY:
+            cmp_sd_solution = sd_milp.compute(**kwargs_computation)
+        elif solution_approach == BEST:
+            cmp_sd_solution = sd_milp.compute_optimal(**kwargs_computation)
+        elif solution_approach == POPULATE:
+            cmp_sd_solution = sd_milp.enumerate(**kwargs_computation)
+        logging.info('  MILP solved (%.1fs).' % (time.time() - t0))
 
-    sd_solutions = _decompress_solutions(
-        cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
-        kwargs[MAX_COST], uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost,
-        orig_model, setup, kwargs['gene_kos'],
-        locals().get('orig_gko_cost'), locals().get('orig_gki_cost'))
-    logging.info(str(sd_solutions.get_num_materialized()) + ' solutions found'
-                 + (' (lazy, estimated %d total).' % sd_solutions.get_num_sols()
-                    if sd_solutions.is_lazy else '.'))
+        # Decompress solutions
+        setup = deepcopy(cmp_sd_solution.sd_setup)
+        setup.update({MODULES: orig_sd_modules, KOCOST: orig_ko_cost, KICOST: orig_ki_cost, REGCOST: orig_reg_cost})
+        if kwargs['gene_kos']:
+            setup.update({GKOCOST: orig_gko_cost, GKICOST: orig_gki_cost})
 
-    return sd_solutions
+        # The decompression modifies the size-1 MCS in place. With several seeds, each run gets its own copy.
+        sd_solutions = _decompress_solutions(
+            cmp_sd_solution, cmp_mapReac, deepcopy(cmp_size1_mcs) if seeds is not None else cmp_size1_mcs,
+            kwargs[MAX_COST], uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost,
+            orig_model, setup, kwargs['gene_kos'],
+            locals().get('orig_gko_cost'), locals().get('orig_gki_cost'),
+            extra_costs=orig_extra_costs)
+        logging.info(str(sd_solutions.get_num_materialized()) + ' solutions found'
+                     + (' (lazy, estimated %d total).' % sd_solutions.get_num_sols()
+                        if sd_solutions.is_lazy else '.'))
+        results[seed] = sd_solutions
+
+    if seeds is None:
+        return sd_solutions
+    return results
 
 
 def postprocess_reg_sd(reg_cost, sd):
@@ -615,8 +677,10 @@ LAZY_EXPANSION_THRESHOLD = 100_000
 
 def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
                           max_cost, uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost,
-                          orig_model, setup, gene_kos, orig_gko_cost, orig_gki_cost):
-    """Decompress MILP solutions, using lazy expansion if estimated count exceeds threshold."""
+                          orig_model, setup, gene_kos, orig_gko_cost, orig_gki_cost, extra_costs=None):
+    """Decompress MILP solutions, using lazy expansion if estimated count exceeds threshold.
+
+    Expanded designs that violate the (uncompressed) extra cost constraints are dropped."""
     logging.info('  Decompressing.')
 
     compressed_sd = []
@@ -633,11 +697,11 @@ def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
         logging.info('  Estimated %d expanded solutions - using lazy expansion.' % estimated)
         sd, group_map, compressed_sd = _build_lazy_representatives(
             cmp_sds, cmp_size1_mcs, cmp_mapReac, max_cost,
-            uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost)
+            uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost, extra_costs=extra_costs)
 
         status = cmp_sd_solution.status
         if status not in [OPTIMAL, TIME_LIMIT_W_SOL] and sd:
-            status = OPTIMAL
+            status = TIME_LIMIT_W_SOL if status == TIME_LIMIT else OPTIMAL
 
         lazy_meta = {
             'compressed_sd': compressed_sd,
@@ -646,6 +710,7 @@ def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
             'uncmp_ki_cost': uncmp_ki_cost,
             'uncmp_reg_cost': uncmp_reg_cost,
             'max_cost': max_cost,
+            'extra_costs': extra_costs,
             'model': orig_model,
             'estimated_total': estimated,
         }
@@ -662,6 +727,7 @@ def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
         for grp_idx, cmp_s in enumerate(cmp_sds):
             expanded = expand_sd([cmp_s], cmp_mapReac)
             expanded = filter_sd_maxcost(expanded, max_cost, uncmp_ko_cost, uncmp_ki_cost)
+            expanded = filter_sd_extra_costs(expanded, extra_costs)
             expanded = postprocess_reg_sd(uncmp_reg_cost, expanded)
             for s in expanded:
                 sd.append(s)
@@ -676,6 +742,7 @@ def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
         for grp_idx, cmp_s in enumerate(cmp_size1_mcs):
             expanded = expand_sd([cmp_s], cmp_mapReac)
             expanded = filter_sd_maxcost(expanded, max_cost, uncmp_ko_cost, uncmp_ki_cost)
+            expanded = filter_sd_extra_costs(expanded, extra_costs)
             expanded = postprocess_reg_sd(uncmp_reg_cost, expanded)
             for s in expanded:
                 if frozenset(s.items()) not in existing:
@@ -684,7 +751,8 @@ def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
                     existing.append(frozenset(s.items()))
             compressed_sd.append(cmp_s)
         if cmp_sd_solution.status not in [OPTIMAL, TIME_LIMIT_W_SOL] and sd:
-            cmp_sd_solution.status = OPTIMAL
+            # MILP without solutions, but size-1 MCS: complete if the MILP was infeasible, not after a time-out
+            cmp_sd_solution.status = TIME_LIMIT_W_SOL if cmp_sd_solution.status == TIME_LIMIT else OPTIMAL
 
     sd_solutions = SDSolutions(orig_model, sd, cmp_sd_solution.status, setup)
     sd_solutions.compressed_sd = compressed_sd
@@ -694,7 +762,7 @@ def _decompress_solutions(cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
 
 
 def _build_lazy_representatives(cmp_sds, cmp_size1_mcs, cmp_mapReac, max_cost,
-                                uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost):
+                                uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost, extra_costs=None):
     """Build one representative expanded solution per compressed group.
 
     Returns (sd, group_map, compressed_sd).
@@ -707,6 +775,7 @@ def _build_lazy_representatives(cmp_sds, cmp_size1_mcs, cmp_mapReac, max_cost,
     for grp_idx, cmp_s in enumerate(cmp_sds):
         expanded = expand_sd([cmp_s.copy()], cmp_mapReac)
         expanded = filter_sd_maxcost(expanded, max_cost, uncmp_ko_cost, uncmp_ki_cost)
+        expanded = filter_sd_extra_costs(expanded, extra_costs)
         expanded = postprocess_reg_sd(uncmp_reg_cost, expanded)
         if expanded:
             sd.append(expanded[0])  # cheapest representative
@@ -719,6 +788,7 @@ def _build_lazy_representatives(cmp_sds, cmp_size1_mcs, cmp_mapReac, max_cost,
     for grp_idx, cmp_s in enumerate(cmp_size1_mcs):
         expanded = expand_sd([cmp_s.copy()], cmp_mapReac)
         expanded = filter_sd_maxcost(expanded, max_cost, uncmp_ko_cost, uncmp_ki_cost)
+        expanded = filter_sd_extra_costs(expanded, extra_costs)
         expanded = postprocess_reg_sd(uncmp_reg_cost, expanded)
         for s in expanded:
             if frozenset(s.items()) not in existing:
@@ -774,6 +844,7 @@ def compute_strain_designs_from_preprocessed(dump, seed=None, solver=None,
     orig_gki_cost = d.get('orig_gki_cost')
     max_cost = d['max_cost']
     cmp_size1_mcs = d['cmp_size1_mcs']
+    extra_costs = d.get('extra_costs')
 
     # Apply overrides
     if seed is not None:
@@ -817,7 +888,7 @@ def compute_strain_designs_from_preprocessed(dump, seed=None, solver=None,
     sd_solutions = _decompress_solutions(
         cmp_sd_solution, cmp_mapReac, cmp_size1_mcs,
         max_cost, uncmp_ko_cost, uncmp_ki_cost, uncmp_reg_cost,
-        orig_model, setup, gene_kos, orig_gko_cost, orig_gki_cost)
+        orig_model, setup, gene_kos, orig_gko_cost, orig_gki_cost, extra_costs=extra_costs)
     logging.info(str(sd_solutions.get_num_materialized()) + ' solutions found'
                  + (' (lazy, estimated %d total).' % sd_solutions.get_num_sols()
                     if sd_solutions.is_lazy else '.'))

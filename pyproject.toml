@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "straindesign"
-version = "1.18"
+version = "1.18.1"
 description = "Computational strain design package for the COBRApy framework"
 readme = {text = "Computational strain design package for the COBRApy framework, offering standard and advanced tools for the analysis and redesign of biological networks", content-type = "text/plain"}
 license = "Apache-2.0"

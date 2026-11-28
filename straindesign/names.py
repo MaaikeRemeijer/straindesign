@@ -156,10 +156,12 @@ KICOST = 'ki_cost'
 GKOCOST = 'gko_cost'
 GKICOST = 'gki_cost'
 REGCOST = 'reg_cost'
+NMN_COST = 'nmn_cost'
 MODULES = 'sd_modules'
 SETUP = 'sd_setup'
 MAX_SOLUTIONS = 'max_solutions'
 MAX_COST = 'max_cost'
+EXTRA_COSTS = 'extra_costs'
 T_LIMIT = 'time_limit'
 SOLUTION_APPROACH = 'solution_approach'
 ANY = 'any'
@@ -167,6 +169,8 @@ BEST = 'best'
 POPULATE = 'populate'
 SEED = 'seed'
 MILP_THREADS = 'milp_threads'
+
+
 
 # LP method selection
 LP_METHOD_AUTO = 'auto'

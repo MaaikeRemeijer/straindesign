@@ -92,7 +92,7 @@ class SDProblem:
     """
 
     def __init__(self, model: Model, sd_modules: List[SDModule], *args, **kwargs):
-        allowed_keys = {KOCOST, KICOST, SOLVER, MAX_COST, 'M', 'essential_kis', SEED, MILP_THREADS}
+        allowed_keys = {KOCOST, KICOST, SOLVER, MAX_COST, 'M', 'essential_kis', SEED, MILP_THREADS, EXTRA_COSTS}
         # set all keys passed in kwargs
         for key, value in dict(kwargs).items():
             if key in allowed_keys:
@@ -157,6 +157,8 @@ class SDProblem:
             self.b_ineq = [0.0, float(np.sum(np.abs(self.cost))), np.inf]
         else:
             self.b_ineq = [0.0, float(self.max_cost), np.inf]
+
+        
         self.z_map_constr_ineq = sparse.csc_matrix((numr, 3))
         self.lb = [1.0 if r in self.essential_kis else 0.0 for r in model.reactions]
         self.ub = [1.0 - float(i) for i in self.z_non_targetable]
@@ -168,6 +170,36 @@ class SDProblem:
         self.z_map_constr_eq = sparse.csc_matrix((numr, 0))
         self.num_modules = 0
         self.indic_constr = []  # Add instances of the class 'Indicator_constraint' later
+
+        # store the raw input
+        self.extra_costs = kwargs.get('extra_costs', None) or []
+
+        # after the existing max_cost row and after self.indic_constr = [] is set:
+        self.idx_rows_extra_costs = []
+        reac_id_set = set(reac_ids)
+        for cost_dict, max_cost in self.extra_costs:
+            # Reactions that are not in the model contribute nothing to the row below, so an unknown
+            # identifier would silently weaken or void the constraint. Mind that network compression
+            # renames lumped reactions - pass identifiers of the compressed model or use compress=False.
+            missing = sorted(set(cost_dict) - reac_id_set)
+            if missing:
+                raise Exception('The ' + EXTRA_COSTS + ' constraint ' + str(cost_dict) + ' references reactions that are '\
+                                    'not in the model: ' + str(missing) + '. If these reactions exist in the uncompressed '\
+                                    'model, they were renamed by the network compression. Use compress=False or map the '\
+                                    'identifiers to the compressed model.')
+            row = [float(cost_dict.get(rid, 0.0)) for rid in reac_ids]
+            self.A_ineq = sparse.vstack([self.A_ineq, sparse.csr_matrix([row])], format='csr')
+            cap = float(max_cost) if max_cost is not None else float(sum(row))
+            self.b_ineq.append(cap)
+            self.idx_rows_extra_costs.append(len(self.b_ineq) - 1)
+
+            # matching empty column, same fix as before (column, not row)
+            self.z_map_constr_ineq = sparse.hstack(
+                [self.z_map_constr_ineq, sparse.csc_matrix((self.z_map_constr_ineq.shape[0], 1))],
+                format='csc')
+
+            logging.info(f'  Extra budget constraint added: {sum(v != 0 for v in row)} reactions, max_cost={cap}')
+        
         # Initialize association between z and variables and variables
         self.z_map_vars = sparse.csc_matrix((numr, numr))
         logging.info('Constructing strain design MILP for solver: ' + self.solver + '.')
@@ -189,9 +221,16 @@ class SDProblem:
 
         # Save continous part of MILP for easy strain design validation
         cont_vars = [i for i in range(0, self.A_ineq.shape[1]) if not i in self.idx_z]
-        self.cont_MILP = ContMILP(self.A_ineq[:, cont_vars], self.b_ineq.copy(), self.A_eq[:, cont_vars], self.b_eq.copy(),
+        # Rows that constrain only z-variables (the extra budget/logic constraints) have an all-zero
+        # continuous part. They carry no information for the validation LP, but a negative right hand
+        # side would turn them into 0 <= negative and render every design invalid. Drop them here.
+        extra_rows = set(self.idx_rows_extra_costs)
+        cont_rows = [i for i in range(0, self.A_ineq.shape[0]) if i not in extra_rows]
+        self.cont_MILP = ContMILP(self.A_ineq[cont_rows, :][:, cont_vars], [self.b_ineq[i] for i in cont_rows],
+                                  self.A_eq[:, cont_vars], self.b_eq.copy(),
                                   [self.lb[i] for i in cont_vars], [self.ub[i] for i in cont_vars], [self.c[i] for i in cont_vars],
-                                  self.z_map_constr_ineq.tocoo(), self.z_map_constr_eq.tocoo(), self.z_map_vars[:, cont_vars].tocoo())
+                                  self.z_map_constr_ineq[:, cont_rows].tocoo(), self.z_map_constr_eq.tocoo(),
+                                  self.z_map_vars[:, cont_vars].tocoo())
 
         # 4. Link LP module to z-variables
         self.link_z()
@@ -733,8 +772,12 @@ class SDProblem:
         knockable_constr_ineq = np.sort(self.z_map_constr_ineq.nonzero()[1])
 
         cont_vars = [False if i in self.idx_z else True for i in range(0, numvars)]
-        M_A_ineq = self.A_ineq[[False if i in knockable_constr_ineq else True for i in range(0, self.A_ineq.shape[0])], :][:, cont_vars]
-        M_b_ineq = [self.b_ineq[i] for i in range(0, self.A_ineq.shape[0]) if i not in knockable_constr_ineq]
+        # The extra budget/logic constraints only involve z-variables, so their continuous part is
+        # all-zero. Keeping them would make every bounding LP infeasible as soon as one of them has a
+        # negative right hand side, which silently leaves the affected constraints unlinked (M = nan).
+        skip_rows = set(knockable_constr_ineq) | set(self.idx_rows_extra_costs)
+        M_A_ineq = self.A_ineq[[False if i in skip_rows else True for i in range(0, self.A_ineq.shape[0])], :][:, cont_vars]
+        M_b_ineq = [self.b_ineq[i] for i in range(0, self.A_ineq.shape[0]) if i not in skip_rows]
         M_A_eq = self.A_eq[:, cont_vars]
         M_b_eq = self.b_eq.copy()
         M_lb = [self.lb[i] for i in np.nonzero(cont_vars)[0]]
